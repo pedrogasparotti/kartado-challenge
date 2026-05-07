@@ -27,6 +27,9 @@ requests==2.32.3
 lxml==5.2.2
 matplotlib==3.10.9
 
+# ML Lifecycle
+mlflow==2.13.2
+
 # Dev / QA
 ruff==0.4.7
 black==24.4.2

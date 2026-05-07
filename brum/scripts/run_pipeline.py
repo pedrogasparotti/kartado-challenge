@@ -20,6 +20,9 @@ import sys
 import time
 from pathlib import Path
 
+import mlflow
+import mlflow.pyfunc
+
 # ---------------------------------------------------------------------------
 # sys.path: ensure brum/ root is importable as "src.*"
 # ---------------------------------------------------------------------------
@@ -220,6 +223,34 @@ def _update_presentation(results: list[dict], brum_root: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# MLflow pyfunc wrapper
+# ---------------------------------------------------------------------------
+
+class YOLOPyfunc(mlflow.pyfunc.PythonModel):
+    """MLflow pyfunc wrapper around the YOLO building-detection model.
+
+    Input DataFrame columns: image_path (str), output_dir (str, optional), conf (float, optional).
+    """
+
+    def load_context(self, context: mlflow.pyfunc.PythonModelContext) -> None:
+        from ultralytics import YOLO
+        self.model = YOLO(context.artifacts["yolo_weights"])
+
+    def predict(self, context, model_input):
+        import pandas as pd
+        from scripts.pipeline_IA import run_pipeline as _run
+        rows = []
+        for _, row in model_input.iterrows():
+            rows.append(_run(
+                image_path=row["image_path"],
+                model=self.model,
+                output_dir=row.get("output_dir"),
+                conf=float(row.get("conf", 0.25)),
+            ))
+        return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -233,20 +264,72 @@ def main() -> None:
 
     cfg = _load_config(cfg_path)
 
-    t_total = time.time()
+    mlflow.set_experiment("brumadinho-yolo")
+    with mlflow.start_run(run_name="full-pipeline"):
 
-    # Stage 1
-    bronze_records, _ = stage_ingest(cfg, brum_root)
+        # --- Params from config ---
+        mlflow.log_params({
+            "yolo_confidence_threshold": cfg.get("yolo_confidence_threshold", 0.25),
+            "yolo_model":                cfg.get("yolo_model_path", ""),
+            "red_r_min":                 cfg["red_threshold"]["r_min"],
+            "red_g_max":                 cfg["red_threshold"]["g_max"],
+            "red_b_max":                 cfg["red_threshold"]["b_max"],
+            "kml_lon_min":               cfg["kml_bbox"]["lon_min"],
+            "kml_lon_max":               cfg["kml_bbox"]["lon_max"],
+            "kml_lat_min":               cfg["kml_bbox"]["lat_min"],
+            "kml_lat_max":               cfg["kml_bbox"]["lat_max"],
+        })
 
-    # Stage 2
-    model = stage_load_model(cfg, brum_root)
+        t_total = time.time()
 
-    # Stage 3
-    results = stage_inference(cfg, brum_root, model, bronze_records)
+        # Stage 1
+        bronze_records, _ = stage_ingest(cfg, brum_root)
+        mlflow.log_metric("bronze_files_ingested", len(bronze_records))
+
+        # Stage 2
+        model = stage_load_model(cfg, brum_root)
+
+        # Stage 3
+        results = stage_inference(cfg, brum_root, model, bronze_records)
+
+        # --- Per-image metrics ---
+        for r in results:
+            key = Path(r["image"]).stem  # "img0", "img1", …
+            mlflow.log_metrics({
+                f"{key}_total":  r["all_buildings"],
+                f"{key}_impact": r["buildings_in_impact_zone"],
+                f"{key}_safe":   r["buildings_safe"],
+            })
+
+        # --- Aggregate metrics ---
+        mlflow.log_metrics({
+            "total_buildings":  sum(r["all_buildings"]            for r in results),
+            "total_impact":     sum(r["buildings_in_impact_zone"] for r in results),
+            "total_safe":       sum(r["buildings_safe"]           for r in results),
+            "images_processed": len(results),
+        })
+
+        # --- Artifacts: annotated PNGs ---
+        results_dir = (brum_root / cfg["paths"]["results_dir"]).resolve()
+        if results_dir.exists():
+            mlflow.log_artifacts(str(results_dir), artifact_path="annotated_images")
+
+        # --- Register YOLO model as pyfunc ---
+        model_weights = (brum_root / cfg.get("yolo_model_path", "data/raw/geo_builds.pt")).resolve()
+        mlflow.pyfunc.log_model(
+            artifact_path="yolo_model",
+            python_model=YOLOPyfunc(),
+            artifacts={"yolo_weights": str(model_weights)},
+            registered_model_name="geo-builds-yolo",
+        )
+
+        print(f"\n[mlflow] Run logged → {mlflow.get_tracking_uri()}")
+        print(f"[mlflow] Run ID     → {mlflow.active_run().info.run_id}")
 
     _print_summary(results)
     _update_presentation(results, brum_root)
     print(f"Pipeline complete in {time.time() - t_total:.1f}s")
+    print("\nTo explore results:  mlflow ui  →  http://127.0.0.1:5000")
 
 
 if __name__ == "__main__":
